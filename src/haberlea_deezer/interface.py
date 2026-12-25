@@ -298,50 +298,50 @@ class ModuleInterface(ModuleBase):
             f"{request.img_type}/{request.md5_hash}/{filename}"
         )
 
-    async def _get_track_data(
-        self, track_id: str, data: dict[str, Any], is_user_uploaded: bool
-    ) -> dict[str, Any]:
-        """Get track data from cache or API.
+    def _track_payload(self, track: dict[str, Any]) -> dict[str, Any]:
+        """Extract song data from a gateway or prefetched payload."""
+        t_data = track.get("DATA", track)
+        return t_data.get("FALLBACK", t_data)
 
-        Args:
-            track_id: Track identifier.
-            data: Pre-fetched data dictionary.
-            is_user_uploaded: Whether track is user-uploaded.
-
-        Returns:
-            Track data dictionary.
-        """
-        if track_id in data:
-            track = data[track_id]
-        elif not is_user_uploaded:
-            track = await self.api.get_track(track_id)
-        else:
-            track = await self.api.get_track_data(track_id)
-
-        t_data = track
-        if not is_user_uploaded:
-            t_data = t_data.get("DATA", t_data)
-        if "FALLBACK" in t_data:
-            t_data = t_data["FALLBACK"]
-
-        return t_data
-
-    def _build_track_tags(self, t_data: dict[str, Any]) -> Tags:
+    def _build_track_tags(
+        self,
+        t_data: dict[str, Any],
+        page_data: dict[str, Any],
+        album_tags: dict[str, Any],
+    ) -> Tags:
         """Build Tags object from track data.
 
         Args:
             t_data: Track data dictionary.
+            page_data: Full song payload from the track page.
+            album_tags: Release metadata from the album page.
 
         Returns:
             Tags object with metadata.
         """
         return Tags(
             track_number=int(t_data.get("TRACK_NUMBER", 0)) or None,
-            copyright=t_data.get("COPYRIGHT"),
+            copyright=(
+                t_data.get("COPYRIGHT")
+                or page_data.get("COPYRIGHT")
+                or album_tags.get("copyright")
+            ),
             isrc=t_data.get("ISRC"),
             disc_number=int(t_data.get("DISK_NUMBER", 0)) or None,
             replay_gain=float(t_data["GAIN"]) if t_data.get("GAIN") else None,
-            release_date=t_data.get("PHYSICAL_RELEASE_DATE"),
+            album_artist=album_tags.get("album_artist"),
+            upc=album_tags.get("upc"),
+            release_date=(
+                album_tags.get("release_date")
+                or t_data.get("PHYSICAL_RELEASE_DATE")
+                or page_data.get("PHYSICAL_RELEASE_DATE")
+                or t_data.get("DIGITAL_RELEASE_DATE")
+                or page_data.get("DIGITAL_RELEASE_DATE")
+            ),
+            total_tracks=album_tags.get("total_tracks"),
+            total_discs=album_tags.get("total_discs"),
+            label=album_tags.get("label"),
+            genres=album_tags.get("genres"),
         )
 
     def _check_track_availability(
@@ -445,11 +445,21 @@ class ModuleInterface(ModuleBase):
             self.quality_map[quality_tier] if not is_user_uploaded else "MP3_MISC"
         )
 
-        # Get track data
-        t_data = await self._get_track_data(track_id, data, is_user_uploaded)
-
-        # Build tags
-        tags = self._build_track_tags(t_data)
+        cached_track = data.get(track_id)
+        if is_user_uploaded:
+            track = (
+                cached_track
+                if cached_track is not None
+                else await self.api.get_track_data(track_id)
+            )
+        else:
+            track = await self.api.get_track(track_id)
+        page_data = self._track_payload(track)
+        t_data = (
+            self._track_payload(cached_track) if cached_track is not None else page_data
+        )
+        album_tags = (cached_track or {}).get("_album_tags", {})
+        tags = self._build_track_tags(t_data, page_data, album_tags)
 
         # Check availability and determine format
         availability = self._check_track_availability(
@@ -499,9 +509,6 @@ class ModuleInterface(ModuleBase):
         if tags.release_date:
             with contextlib.suppress(ValueError, IndexError):
                 release_year = int(tags.release_date.split("-")[0])
-
-        # Get original track data for lyrics
-        track = await self.api.get_track(track_id) if not is_user_uploaded else {}
 
         return TrackInfo(
             name=track_name,
@@ -631,8 +638,10 @@ class ModuleInterface(ModuleBase):
         total_discs = int(tracks_data[-1]["DISK_NUMBER"]) if tracks_data else 0
 
         # Release date
-        release_date = a_data.get("ORIGINAL_RELEASE_DATE") or a_data.get(
-            "PHYSICAL_RELEASE_DATE"
+        release_date = (
+            a_data.get("ORIGINAL_RELEASE_DATE")
+            or a_data.get("PHYSICAL_RELEASE_DATE")
+            or a_data.get("DIGITAL_RELEASE_DATE")
         )
         release_year = int(release_date.split("-")[0]) if release_date else 0
 
@@ -654,14 +663,14 @@ class ModuleInterface(ModuleBase):
             "upc": a_data.get("UPC"),
             "label": a_data.get("LABEL_NAME"),
             "album_artist": a_data.get("ART_NAME"),
+            "copyright": a_data.get("COPYRIGHT") or a_data.get("PRODUCER_LINE"),
             "release_date": release_date,
             "genres": genres,
         }
 
         for t in tracks_data:
             tid = str(t["SNG_ID"])
-            track_data[tid] = t
-            track_data[tid]["_album_tags"] = album_tags
+            track_data[tid] = {**t, "_album_tags": album_tags}
 
         return AlbumInfo(
             name=a_data.get("ALB_TITLE", ""),
