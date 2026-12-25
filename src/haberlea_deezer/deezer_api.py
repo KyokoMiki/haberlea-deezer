@@ -4,6 +4,7 @@ This module provides async API access to Deezer's music streaming service,
 handling authentication, track metadata, and encrypted stream downloads.
 """
 
+from asyncio import IncompleteReadError, timeout
 from collections.abc import Callable
 from hashlib import md5
 from math import ceil
@@ -21,7 +22,27 @@ from yarl import URL
 from haberlea.utils.exceptions import ModuleAPIError, ModuleAuthError
 from haberlea.utils.utils import DownloadConfig, create_aiohttp_session, download_file
 
-from .results import LoginResult
+from .results import FlacStreamInfo, LoginResult
+
+_BLOWFISH_BLOCK_SIZE = 2048
+
+
+def _parse_flac_stream_info(header: bytes) -> FlacStreamInfo | None:
+    if (
+        len(header) < 42
+        or header[:4] != b"fLaC"
+        or header[4] & 0x7F != 0
+        or int.from_bytes(header[5:8], "big") != 34
+    ):
+        return None
+
+    # STREAMINFO packs sample rate, channel count, bit depth and sample count.
+    packed = int.from_bytes(header[18:26], "big")
+    sample_rate = packed >> 44
+    bit_depth = ((packed >> 36) & 0x1F) + 1
+    if sample_rate == 0 or bit_depth < 4:
+        return None
+    return FlacStreamInfo(sample_rate=sample_rate, bit_depth=bit_depth)
 
 
 class DeezerApiError(msgspec.Struct):
@@ -161,6 +182,8 @@ class DeezerApi:
             for key, fmt in format_map.items():
                 if results["USER"]["OPTIONS"].get(key):
                     self.available_formats.append(fmt)
+            if "FLAC" in self.available_formats:
+                self.available_formats.append("FLAC_24")
 
         return data["results"]
 
@@ -498,7 +521,7 @@ class DeezerApi:
             track_id: Track identifier.
             track_token: Track authentication token.
             track_token_expiry: Token expiry timestamp.
-            audio_format: Audio format (MP3_128, MP3_320, FLAC).
+            audio_format: Audio format (e.g. MP3_128, MP3_320, FLAC, FLAC_24).
 
         Returns:
             Streaming URL string.
@@ -529,7 +552,48 @@ class DeezerApi:
         async with self.session.post(self.MEDIA_URL, json=payload) as response:
             data = msgspec.json.decode(await response.read())
 
-        return data["data"][0]["media"][0]["sources"][0]["url"]
+        try:
+            return data["data"][0]["media"][0]["sources"][0]["url"]
+        except (KeyError, IndexError) as e:
+            raise ModuleAPIError(
+                error_code=404,
+                error_message=f"No media URL for {audio_format} (track {track_id})",
+                api_endpoint=self.MEDIA_URL,
+                module_name="deezer",
+            ) from e
+
+    async def probe_flac_stream_info(
+        self,
+        track_id: str,
+        track_token: str,
+        track_token_expiry: float,
+        audio_format: str,
+    ) -> FlacStreamInfo | None:
+        """Read the FLAC STREAMINFO without downloading the full track."""
+        try:
+            async with timeout(10):
+                url = await self.get_track_url(
+                    track_id, track_token, track_token_expiry, audio_format
+                )
+                async with self.session.get(
+                    url,
+                    headers={
+                        "Range": f"bytes=0-{_BLOWFISH_BLOCK_SIZE - 1}",
+                        "Accept-Encoding": "identity",
+                    },
+                ) as response:
+                    response.raise_for_status()
+                    try:
+                        block = await response.content.readexactly(_BLOWFISH_BLOCK_SIZE)
+                    except IncompleteReadError as e:
+                        block = e.partial
+        except (aiohttp.ClientError, TimeoutError, ModuleAPIError, msgspec.DecodeError):
+            return None
+
+        decrypt = self._create_blowfish_decryptor(
+            self.get_blowfish_key(track_id), chunk_size=_BLOWFISH_BLOCK_SIZE
+        )
+        return _parse_flac_stream_info(decrypt(block, 0))
 
     def get_blowfish_key(self, track_id: str) -> bytes:
         """Generate Blowfish decryption key for a track.
@@ -567,7 +631,7 @@ class DeezerApi:
         Raises:
             ValueError: If chunk_size is not a multiple of 2048.
         """
-        block_size = 2048
+        block_size = _BLOWFISH_BLOCK_SIZE
         if chunk_size % block_size != 0:
             raise ValueError(
                 f"chunk_size must be a multiple of {block_size}, got {chunk_size}"

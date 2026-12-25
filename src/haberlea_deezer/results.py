@@ -21,6 +21,13 @@ class TrackCodecInfo(msgspec.Struct, frozen=True):
     bitrate: int | None
 
 
+class FlacStreamInfo(msgspec.Struct, frozen=True):
+    """Sample rate in Hz and bit depth of a FLAC stream."""
+
+    sample_rate: int
+    bit_depth: int
+
+
 class LoginResult(msgspec.Struct, frozen=True):
     """Login result, replaces tuple[str, dict[str, Any]]."""
 

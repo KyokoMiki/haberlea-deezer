@@ -10,7 +10,9 @@ import re
 from enum import Enum, auto
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.error import HTTPError
+from urllib.parse import ParseResult, urljoin, urlparse
+from urllib.request import HTTPRedirectHandler, build_opener
 
 from yarl import URL
 
@@ -28,6 +30,7 @@ from haberlea.utils.models import (
     DownloadTypeEnum,
     ImageFileTypeEnum,
     LyricsInfo,
+    ManualEnum,
     MediaIdentification,
     ModuleController,
     ModuleInformation,
@@ -64,6 +67,7 @@ module_information = ModuleInformation(
     session_settings={"email": "", "password": "", "user_arl": ""},
     session_storage_variables=["arl"],
     netlocation_constant=["deezer", "dzr"],
+    url_decoding=ManualEnum.manual,
     url_constants={
         "track": DownloadTypeEnum.track,
         "album": DownloadTypeEnum.album,
@@ -83,6 +87,11 @@ class ImageType(Enum):
     user = auto()
     misc = auto()
     talk = auto()
+
+
+class _ShortLinkRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl) -> None:
+        return None
 
 
 class ModuleInterface(ModuleBase):
@@ -133,7 +142,7 @@ class ModuleInterface(ModuleBase):
             QualityEnum.MEDIUM: "MP3_320",
             QualityEnum.HIGH: "MP3_320",
             QualityEnum.LOSSLESS: "FLAC",
-            QualityEnum.HIFI: "FLAC",
+            QualityEnum.HIFI: "FLAC_24",
         }
 
         self.quality_tier = module_controller.haberlea_options.quality_tier
@@ -197,9 +206,9 @@ class ModuleInterface(ModuleBase):
         """
         parsed = urlparse(url)
 
-        # Handle short links
+        if parsed.hostname == "link.deezer.com":
+            parsed = self._resolve_short_link(url)
         if parsed.hostname == "dzr.page.link":
-            # Short links not supported in async context
             raise InvalidURLError(url, "Short links not supported")
 
         path_match = re.match(
@@ -218,6 +227,43 @@ class ModuleInterface(ModuleBase):
             media_id=media_id,
             original_url=url,
         )
+
+    def _resolve_short_link(self, url: str) -> ParseResult:
+        opener = build_opener(_ShortLinkRedirectHandler())
+        parsed = urlparse(url)
+        for _ in range(5):
+            if parsed.scheme not in ("http", "https") or (
+                parsed.netloc.lower() != "link.deezer.com"
+            ):
+                raise InvalidURLError(url, "Invalid Deezer short-link URL")
+
+            target = parsed.geturl()
+            try:
+                with opener.open(target, timeout=5):
+                    raise InvalidURLError(url, "Deezer short link did not redirect")
+            except HTTPError as e:
+                with e:
+                    location = e.headers.get("Location")
+                    if e.code not in (301, 302, 303, 307, 308) or not location:
+                        raise InvalidURLError(
+                            url, "Deezer short link did not redirect"
+                        ) from e
+            except (OSError, ValueError) as e:
+                raise InvalidURLError(url, "Could not resolve Deezer short link") from e
+
+            try:
+                parsed = urlparse(urljoin(target, location))
+                host = parsed.hostname or ""
+            except ValueError as e:
+                raise InvalidURLError(url, "Invalid short-link redirect") from e
+            if parsed.scheme not in ("http", "https") or not (
+                host == "deezer.com" or host.endswith(".deezer.com")
+            ):
+                raise InvalidURLError(url, "Short link did not redirect to Deezer")
+            if host != "link.deezer.com":
+                return parsed
+
+        raise InvalidURLError(url, "Too many Deezer short-link redirects")
 
     def _get_image_url(self, request: ImageRequest) -> str:
         """Generate Deezer CDN image URL.
@@ -349,6 +395,7 @@ class ModuleInterface(ModuleBase):
             "MP3_128": CodecEnum.MP3,
             "MP3_320": CodecEnum.MP3,
             "FLAC": CodecEnum.FLAC,
+            "FLAC_24": CodecEnum.FLAC,
         }
         codec = codec_map.get(audio_format, CodecEnum.MP3)
 
@@ -406,6 +453,19 @@ class ModuleInterface(ModuleBase):
         codec = codec_info.codec
         bitrate = codec_info.bitrate
 
+        stream_track_id = t_data["SNG_ID"]
+        track_token = t_data.get("TRACK_TOKEN", "")
+        track_token_expiry = float(t_data.get("TRACK_TOKEN_EXPIRE", 0))
+        sample_rate = 44.1
+        bit_depth = 24 if audio_format == "FLAC_24" else 16
+        if codec is CodecEnum.FLAC and error is None:
+            stream_info = await self.api.probe_flac_stream_info(
+                stream_track_id, track_token, track_token_expiry, audio_format
+            )
+            if stream_info is not None:
+                sample_rate = stream_info.sample_rate / 1000
+                bit_depth = stream_info.bit_depth
+
         # Build track name
         track_name = t_data.get("SNG_TITLE", "")
         if t_data.get("VERSION"):
@@ -444,13 +504,13 @@ class ModuleInterface(ModuleBase):
             release_year=release_year,
             explicit=t_data.get("EXPLICIT_LYRICS") == "1",
             artist_id=str(t_data.get("ART_ID", "")),
-            bit_depth=16,
-            sample_rate=44.1,
+            bit_depth=bit_depth,
+            sample_rate=sample_rate,
             bitrate=bitrate,
             download_data={
-                "track_id": t_data["SNG_ID"],
-                "track_token": t_data.get("TRACK_TOKEN", ""),
-                "track_token_expiry": float(t_data.get("TRACK_TOKEN_EXPIRE", 0)),
+                "track_id": stream_track_id,
+                "track_token": track_token,
+                "track_token_expiry": track_token_expiry,
                 "format": audio_format,
             },
             cover_data={"md5": t_data.get("ALB_PICTURE", "")},
@@ -473,7 +533,7 @@ class ModuleInterface(ModuleBase):
         Returns:
             Best available format string, or None if none available.
         """
-        formats_priority = ["FLAC", "MP3_320", "MP3_128"]
+        formats_priority = ["FLAC_24", "FLAC", "MP3_320", "MP3_128"]
 
         # Start from target format
         try:
@@ -483,7 +543,7 @@ class ModuleInterface(ModuleBase):
 
         for fmt in formats_priority[start_idx:]:
             filesize_key = f"FILESIZE_{fmt}"
-            if track_data.get(filesize_key, "0") != "0":
+            if track_data.get(filesize_key) not in (None, "", "0", 0):
                 return fmt
 
         return None
