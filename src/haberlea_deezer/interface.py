@@ -14,10 +14,13 @@ from urllib.error import HTTPError
 from urllib.parse import ParseResult, urljoin, urlparse
 from urllib.request import HTTPRedirectHandler, build_opener
 
-from yarl import URL
-
 from haberlea.plugins.base import ModuleBase
-from haberlea.utils.exceptions import InvalidURLError, ModuleAuthError
+from haberlea.utils.exceptions import (
+    InvalidURLError,
+    ModuleAPIError,
+    ModuleAuthError,
+    TemporarySettingsError,
+)
 from haberlea.utils.models import (
     AlbumInfo,
     ArtistInfo,
@@ -125,16 +128,17 @@ class ModuleInterface(ModuleBase):
             client_secret=self.settings["client_secret"],
             bf_secret=self.settings["bf_secret"],
             track_url_key=self.settings.get("track_url_key", ""),
+            restore_session=self._restore_session,
         )
 
-        # Set ARL for auto-relogin when api_token expires
-        arl = self.settings.get("user_arl", "")
-        if arl:
-            self.api._arl = arl
-            # Set cookie for session
-            self.api.session.cookie_jar.update_cookies(
-                {"arl": arl}, URL("https://www.deezer.com")
-            )
+        self._arl = self.settings.get("user_arl", "")
+        if not self._arl:
+            with contextlib.suppress(FileNotFoundError, TemporarySettingsError):
+                saved_arl = self.tsc.read("arl")
+                if isinstance(saved_arl, str):
+                    self._arl = saved_arl
+        if self._arl:
+            self.api.set_arl(self._arl)
 
         self.quality_map: dict[QualityEnum, str] = {
             QualityEnum.MINIMUM: "MP3_128",
@@ -152,6 +156,11 @@ class ModuleInterface(ModuleBase):
         """Close the module and release resources."""
         await self.api.close()
 
+    async def _restore_session(self) -> None:
+        await self.login(
+            self.settings.get("email", ""), self.settings.get("password", "")
+        )
+
     async def login(self, email: str, password: str) -> None:
         """Authenticate with Deezer.
 
@@ -162,12 +171,12 @@ class ModuleInterface(ModuleBase):
         Raises:
             ModuleAuthError: If authentication fails.
         """
-        arl = self.settings.get("user_arl", "")
+        arl = self._arl
 
         if arl:
             try:
                 await self.api.login_via_arl(arl)
-            except ModuleAuthError:
+            except (ModuleAPIError, ModuleAuthError):
                 if email and password:
                     result = await self.api.login_via_email(email, password)
                     arl = result.arl
@@ -179,6 +188,7 @@ class ModuleInterface(ModuleBase):
         else:
             raise ModuleAuthError(module_name="deezer")
 
+        self._arl = arl
         self.tsc.set("arl", arl)
         self._check_subscription()
 

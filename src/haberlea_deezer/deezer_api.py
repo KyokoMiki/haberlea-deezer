@@ -4,8 +4,8 @@ This module provides async API access to Deezer's music streaming service,
 handling authentication, track metadata, and encrypted stream downloads.
 """
 
-from asyncio import IncompleteReadError, timeout
-from collections.abc import Callable
+from asyncio import IncompleteReadError, Lock, timeout
+from collections.abc import Awaitable, Callable
 from hashlib import md5
 from math import ceil
 from pathlib import Path
@@ -70,6 +70,8 @@ class DeezerApi:
         client_secret: str,
         bf_secret: str,
         track_url_key: str = "",
+        *,
+        restore_session: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         """Initialize the Deezer API client.
 
@@ -78,6 +80,7 @@ class DeezerApi:
             client_secret: Deezer OAuth client secret.
             bf_secret: Blowfish encryption secret for track decryption.
             track_url_key: Optional track URL key for legacy URLs.
+            restore_session: Optional callback to restore a saved account session.
         """
         self.client_id = client_id
         self.client_secret = client_secret
@@ -106,6 +109,8 @@ class DeezerApi:
         self.renew_timestamp: float = 0
         self.available_formats: list[str] = ["MP3_128"]
         self._arl: str = ""  # Store ARL for auto-relogin
+        self._restore_session = restore_session
+        self._auth_lock = Lock()
 
     async def close(self) -> None:
         """Close the aiohttp session."""
@@ -127,40 +132,26 @@ class DeezerApi:
         Raises:
             ModuleAPIError: If the API returns an error.
         """
-        if payload is None:
-            payload = {}
+        payload = {} if payload is None else payload
+        requires_token = method not in ("deezer.getUserData", "user.getArl")
+        if requires_token:
+            await self._ensure_session()
 
-        # Auto-relogin if api_token is empty but we have ARL
-        if (
-            not self.api_token
-            and self._arl
-            and method not in ("deezer.getUserData", "user.getArl")
+        data = await self._post_gateway(
+            method, payload, self.api_token if requires_token else ""
+        )
+        errors = data.get("error") or {}
+        if requires_token and (
+            "VALID_TOKEN_REQUIRED" in errors
+            or any(
+                "invalid csrf token" in str(error).lower() for error in errors.values()
+            )
         ):
             await self._gw_api_call("deezer.getUserData")
-
-        # Use empty token for auth methods
-        api_token = (
-            self.api_token
-            if method not in ("deezer.getUserData", "user.getArl")
-            else ""
-        )
-
-        params = {
-            "method": method,
-            "input": "3",
-            "api_version": "1.0",
-            "api_token": api_token,
-            "cid": str(randint(0, 1_000_000_000)),
-        }
-
-        async with self.session.post(
-            self.GW_LIGHT_URL, params=params, json=payload
-        ) as response:
-            data = msgspec.json.decode(await response.read())
+            data = await self._post_gateway(method, payload, self.api_token)
 
         if data.get("error"):
-            error_type = list(data["error"].keys())[0]
-            error_msg = str(list(data["error"].values())[0])
+            error_type, error_msg = next(iter(data["error"].items()))
             raise ModuleAPIError(
                 error_code=400,
                 error_message=f"{error_type}: {error_msg}",
@@ -186,6 +177,30 @@ class DeezerApi:
                 self.available_formats.append("FLAC_24")
 
         return data["results"]
+
+    async def _post_gateway(
+        self, method: str, payload: dict[str, Any], api_token: str
+    ) -> dict[str, Any]:
+        params = {
+            "method": method,
+            "input": "3",
+            "api_version": "1.0",
+            "api_token": api_token,
+            "cid": str(randint(0, 1_000_000_000)),
+        }
+        async with self.session.post(
+            self.GW_LIGHT_URL, params=params, json=payload
+        ) as response:
+            return msgspec.json.decode(await response.read())
+
+    async def _ensure_session(self) -> None:
+        if not self.api_token:
+            async with self._auth_lock:
+                if not self.api_token and self._arl:
+                    if self._restore_session is not None:
+                        await self._restore_session()
+                    else:
+                        await self.login_via_arl(self._arl)
 
     async def _public_api_call(self, endpoint: str) -> dict[str, Any]:
         """Make a call to Deezer's public API.
@@ -215,6 +230,13 @@ class DeezerApi:
 
         return data
 
+    def set_arl(self, arl: str) -> None:
+        """Set the credential used to authenticate the gateway session."""
+        self._arl = arl
+        self.session.cookie_jar.update_cookies(
+            {"arl": arl}, URL("https://www.deezer.com")
+        )
+
     async def login_via_arl(self, arl: str) -> dict[str, Any]:
         """Authenticate using ARL cookie.
 
@@ -227,20 +249,18 @@ class DeezerApi:
         Raises:
             ModuleAuthError: If the ARL is invalid.
         """
-        # Store ARL for auto-relogin
-        self._arl = arl
-
-        # Set cookie with proper domain for Deezer
-        self.session.cookie_jar.update_cookies(
-            {"arl": arl}, URL("https://www.deezer.com")
-        )
-
-        user_data = await self._gw_api_call("deezer.getUserData")
-
-        if not user_data["USER"]["USER_ID"]:
+        self.set_arl(arl)
+        try:
+            user_data = await self._gw_api_call("deezer.getUserData")
+            if user_data["USER"].get("USER_ID") in (None, "", 0, "0"):
+                raise ModuleAuthError(module_name="deezer")
+        except (ModuleAPIError, ModuleAuthError):
             self.session.cookie_jar.clear()
             self._arl = ""
-            raise ModuleAuthError(module_name="deezer")
+            self.api_token = ""
+            self.license_token = ""
+            self.renew_timestamp = 0
+            raise
 
         return user_data
 
@@ -526,6 +546,8 @@ class DeezerApi:
         Returns:
             Streaming URL string.
         """
+        await self._ensure_session()
+
         # Renew license token if expired (1 hour)
         if time() - self.renew_timestamp >= 3600:
             await self._gw_api_call("deezer.getUserData")
